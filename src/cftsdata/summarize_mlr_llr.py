@@ -23,6 +23,12 @@ EXPECTED_SUFFIXES = [
     SUFFIXES['abr_noise_power'],
     SUFFIXES['mlr_noise_power'],
     SUFFIXES['llr_noise_power'],
+    SUFFIXES['abr_segment_waveforms'],
+    SUFFIXES['mlr_segment_waveforms'],
+    SUFFIXES['llr_segment_waveforms'],
+    SUFFIXES['abr_segment_noise_power'],
+    SUFFIXES['mlr_segment_noise_power'],
+    SUFFIXES['llr_segment_noise_power'],
     'waveforms.pdf',
     SUFFIXES['processing_settings'],
 ]
@@ -59,6 +65,7 @@ EPOCH_SETTINGS = {
     'duration': 400e-3,
     'target_fs': 10e3,
     'filters': FILTERS,
+    'n_segments': 4,
 }
 
 
@@ -137,6 +144,55 @@ def noise_power(epochs, grouping):
     return variance.div(n, axis=0)
 
 
+def assign_segments(trials, grouping, n_segments):
+    '''
+    Split each group of trials into `n_segments` consecutive segments in time
+
+    Trials are ordered by onset (`t0`) within each group (e.g., frequency and
+    level) and split into `n_segments` runs of (nearly) equal size, numbered
+    from 0. This separates changes within a session (adaptation, or a change
+    in arousal over the session) from changes between sessions.
+
+    Returns
+    -------
+    trials : pd.DataFrame
+        `trials` with `segment` appended to the index.
+    '''
+    t0 = pd.Series(trials.index.get_level_values('t0'), index=trials.index)
+    g = t0.groupby(grouping)
+    order = g.rank(method='first').values - 1
+    n = g.transform('size').values
+    segment = (order * n_segments // n).astype(int)
+    result = trials.set_index(pd.Index(segment, name='segment'), append=True)
+    # `bandpass` needs the sampling rate.
+    result.attrs.update(trials.attrs)
+    return result
+
+
+def segment_averages(filtered, grouping):
+    '''
+    Average and noise power of each segment of filtered trials
+
+    `filtered` must have `segment` in the index (see `assign_segments`). The
+    number of trials (`epoch_n`) and the onset of the first and last trial
+    (`t0_start`, `t0_end`, s re. the start of the recording) of each segment
+    are appended to the index.
+    '''
+    by_segment = grouping + ['segment']
+    average = filtered.groupby(by_segment).mean()
+    noise = noise_power(filtered, by_segment).loc[average.index]
+    t0 = pd.Series(filtered.index.get_level_values('t0'), index=filtered.index)
+    info = pd.DataFrame({
+        'epoch_n': filtered.groupby(by_segment).size(),
+        't0_start': t0.groupby(by_segment).min(),
+        't0_end': t0.groupby(by_segment).max(),
+    }).loc[average.index]
+    index = pd.MultiIndex.from_frame(info.reset_index())
+    average.index = index
+    noise.index = index
+    return average, noise
+
+
 def run_info(filename):
     '''
     Information about the processing run common to all settings files
@@ -155,7 +211,7 @@ def run_info(filename):
 def load_epochs(fh, average=True, reject_threshold=None,
                 reject_mode='absolute value', reject_filter=None,
                 averages=None, offset=-100e-3, duration=400e-3, target_fs=10e3,
-                filters=None, return_noise=False):
+                filters=None, return_noise=False, n_segments=None):
     '''
     Load MLR/LLR epochs and extract the ABR, MLR and LLR bands
 
@@ -180,15 +236,25 @@ def load_epochs(fh, average=True, reject_threshold=None,
     instead, which is cheaper. Filtering is linear, so the two averages agree
     up to rounding.
 
+    If `n_segments` is set (requires `return_noise`), the trials of each
+    frequency and level are also split into `n_segments` consecutive segments
+    in time (see `assign_segments`), and the average and noise power of each
+    segment are returned for each band (see `segment_averages`).
+
     Returns
     -------
     result : dict
         Waveforms for `raw` and each band in `filters`.
     noise : dict
         Only if `return_noise`. Noise power (V²) for each band in `filters`.
+    segments : dict
+        Only if `n_segments`. For each band in `filters`, a tuple of the
+        segment averages and their noise power.
     '''
     if return_noise and not average:
         raise ValueError('return_noise requires average')
+    if n_segments is not None and not return_noise:
+        raise ValueError('n_segments requires return_noise')
     if filters is None:
         filters = FILTERS
     if reject_filter is None:
@@ -212,6 +278,8 @@ def load_epochs(fh, average=True, reject_threshold=None,
     epochs = fh._apply_n(epochs, averages)
 
     trials = epochs
+    if n_segments is not None:
+        trials = assign_segments(trials, grouping, n_segments)
     if average:
         epoch_n = epochs.groupby(grouping).size()
         epochs = epochs.groupby(grouping).mean()
@@ -224,6 +292,7 @@ def load_epochs(fh, average=True, reject_threshold=None,
 
     result = {'raw': epochs}
     noise = {}
+    segments = {}
     for name, f in filters.items():
         if return_noise:
             # Average and noise power from the same filtered trials.
@@ -234,10 +303,14 @@ def load_epochs(fh, average=True, reject_threshold=None,
             band_noise.index = info_index
             result[name] = band_average
             noise[name] = band_noise
+            if n_segments is not None:
+                segments[name] = segment_averages(filtered, grouping)
         else:
             # Filtering the average is much cheaper than filtering every trial
             # and gives the same result, since filtering is linear.
             result[name] = bandpass(epochs, f['order'], f['band'])
+    if n_segments is not None:
+        return result, noise, segments
     if return_noise:
         return result, noise
     return result
@@ -272,7 +345,7 @@ def plot_epochs(epochs, filters=None):
 def process_file(filename, manager):
     with manager.create_cb() as cb:
         fh = abr.load(filename)
-        epochs, noise = load_epochs(fh, return_noise=True, **EPOCH_SETTINGS)
+        epochs, noise, segments = load_epochs(fh, return_noise=True, **EPOCH_SETTINGS)
         figure = plot_epochs(epochs, EPOCH_SETTINGS['filters'])
 
         settings = {
@@ -294,12 +367,18 @@ def process_file(filename, manager):
                             'range shown in waveforms.pdf only)',
             'noise_power': 'squared SEM of the average: within-polarity '
                            'variance of the filtered trials, pooled, / epoch_n',
+            'segments': 'trials of each frequency and level split into '
+                        'n_segments consecutive runs by onset (t0); average '
+                        'and noise power saved for each',
         }
 
         for k, v in epochs.items():
             manager.save_dataframe(v, f'{k} average waveforms.csv')
         for k, v in noise.items():
             manager.save_dataframe(v, SUFFIXES[f'{k.lower()}_noise_power'])
+        for k, (seg_average, seg_noise) in segments.items():
+            manager.save_dataframe(seg_average, SUFFIXES[f'{k.lower()}_segment_waveforms'])
+            manager.save_dataframe(seg_noise, SUFFIXES[f'{k.lower()}_segment_noise_power'])
         manager.save_fig(figure, 'waveforms.pdf')
         manager.save_dict(settings, SUFFIXES['processing_settings'])
 

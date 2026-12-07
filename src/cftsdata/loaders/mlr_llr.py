@@ -16,6 +16,12 @@ SUFFIXES = {
     'abr_noise_power': 'ABR noise power.csv',
     'mlr_noise_power': 'MLR noise power.csv',
     'llr_noise_power': 'LLR noise power.csv',
+    'abr_segment_waveforms': 'ABR segment average waveforms.csv',
+    'mlr_segment_waveforms': 'MLR segment average waveforms.csv',
+    'llr_segment_waveforms': 'LLR segment average waveforms.csv',
+    'abr_segment_noise_power': 'ABR segment noise power.csv',
+    'mlr_segment_noise_power': 'MLR segment noise power.csv',
+    'llr_segment_noise_power': 'LLR segment noise power.csv',
     'stimulus_waveforms': 'stimulus waveforms.csv',
     'stimulus_spl': 'stimulus SPL.csv',
     'processing_settings': 'MLR LLR processing settings.json',
@@ -165,6 +171,107 @@ def llr_noise_power(filename):
     See `noise_power`.
     '''
     return noise_power(filename)
+
+
+# Saved in the index of the segment files, after frequency, level and segment.
+SEGMENT_INFO = ['epoch_n', 't0_start', 't0_end']
+
+
+def _read_segments(filename):
+    df = pd.read_csv(filename)
+    df = df.set_index(['frequency', 'level', 'segment'] + SEGMENT_INFO)
+    df.columns = df.columns.astype(float)
+    return df
+
+
+def segments(filename):
+    '''
+    Load any of the segment average waveform or noise power files saved by
+    `cftsdata.summarize_mlr_llr.process_file`
+
+    The trials of each frequency and level are split into consecutive
+    segments in time (numbered from 0, see
+    `cftsdata.summarize_mlr_llr.assign_segments`), and each segment is
+    averaged on its own. Use these to compare the start and end of a session,
+    e.g., to separate adaptation or a change in arousal within a session from
+    a change between sessions. Use the `{band}_segment_waveforms` and
+    `{band}_segment_noise_power` loaders to name the band instead.
+
+    Excess power is measured per segment as for the whole session (see
+    `noise_power`). The segments have fewer trials, so their noise power is
+    higher. `epoch_n`, `t0_start` and `t0_end` are dropped; use
+    `segment_info` to load them.
+    '''
+    return _read_segments(filename).droplevel(SEGMENT_INFO)
+
+
+def segment_info(filename):
+    '''
+    Load the number of trials and the onset of the first and last trial
+    (s re. the start of the recording) in each segment
+
+    These are the same in all segment files, so any of them can be passed.
+    Given the dataset folder, the ABR segment average waveforms are read.
+
+    Returns
+    -------
+    df : pd.DataFrame
+        `epoch_n`, `t0_start` and `t0_end`, indexed by frequency, level and
+        segment.
+    '''
+    filename = Path(filename)
+    if not filename.name.endswith('.csv'):
+        filename = filename / f'{filename.stem} {SUFFIXES["abr_segment_waveforms"]}'
+    return _read_segments(filename).index.to_frame(index=False) \
+        .set_index(['frequency', 'level', 'segment'])
+
+
+@ensure_suffix(SUFFIXES['abr_segment_waveforms'])
+def abr_segment_waveforms(filename):
+    '''
+    Load the ABR average waveforms of each segment. See `segments`.
+    '''
+    return segments(filename)
+
+
+@ensure_suffix(SUFFIXES['mlr_segment_waveforms'])
+def mlr_segment_waveforms(filename):
+    '''
+    Load the MLR average waveforms of each segment. See `segments`.
+    '''
+    return segments(filename)
+
+
+@ensure_suffix(SUFFIXES['llr_segment_waveforms'])
+def llr_segment_waveforms(filename):
+    '''
+    Load the LLR average waveforms of each segment. See `segments`.
+    '''
+    return segments(filename)
+
+
+@ensure_suffix(SUFFIXES['abr_segment_noise_power'])
+def abr_segment_noise_power(filename):
+    '''
+    Load the noise power of the ABR average of each segment. See `segments`.
+    '''
+    return segments(filename)
+
+
+@ensure_suffix(SUFFIXES['mlr_segment_noise_power'])
+def mlr_segment_noise_power(filename):
+    '''
+    Load the noise power of the MLR average of each segment. See `segments`.
+    '''
+    return segments(filename)
+
+
+@ensure_suffix(SUFFIXES['llr_segment_noise_power'])
+def llr_segment_noise_power(filename):
+    '''
+    Load the noise power of the LLR average of each segment. See `segments`.
+    '''
+    return segments(filename)
 
 
 @ensure_suffix(SUFFIXES['stimulus_waveforms'])
