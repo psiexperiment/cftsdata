@@ -416,9 +416,12 @@ def process_file(filename, manager):
                            'artifact reject criterion',
             # Artifact reject used during acquisition, for comparison with
             # the trial peaks. Not applied here unless `reject_threshold` is
-            # set.
-            'acquisition_reject_threshold': fh.get_setting_default('reject_threshold', None),
-            'acquisition_reject_mode': fh.get_setting_default('reject_mode', 'absolute value'),
+            # set. Resolved as `saved-last`, since the setting can change
+            # during a recording.
+            'acquisition_reject_threshold': fh.get_setting(
+                'reject_threshold', default=None, reconcile='last'),
+            'acquisition_reject_mode': fh.get_setting(
+                'reject_mode', default='absolute value', reconcile='last'),
         }
 
         for k, v in epochs.items():
