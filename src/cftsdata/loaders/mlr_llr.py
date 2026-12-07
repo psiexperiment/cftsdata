@@ -22,6 +22,7 @@ SUFFIXES = {
     'abr_segment_noise_power': 'ABR segment noise power.csv',
     'mlr_segment_noise_power': 'MLR segment noise power.csv',
     'llr_segment_noise_power': 'LLR segment noise power.csv',
+    'trial_peaks': 'trial peaks.csv',
     'stimulus_waveforms': 'stimulus waveforms.csv',
     'stimulus_spl': 'stimulus SPL.csv',
     'processing_settings': 'MLR LLR processing settings.json',
@@ -272,6 +273,31 @@ def llr_segment_noise_power(filename):
     Load the noise power of the LLR average of each segment. See `segments`.
     '''
     return segments(filename)
+
+
+@ensure_suffix(SUFFIXES['trial_peaks'])
+def trial_peaks(filename):
+    '''
+    Load the peak absolute value of every trial in each band
+
+    Saved by `cftsdata.summarize_mlr_llr.process_file`, from the filtered
+    trials over the full epoch, for all trials (none are rejected by the
+    summary). The ABR-band peak is what artifact reject tests, so the fraction
+    of trials with `ABR peak` over a threshold estimates how active the animal
+    was (muscle and movement artifacts). Use one threshold for all sessions
+    to compare them; the threshold used during acquisition is
+    `acquisition_reject_threshold` in `processing_settings`.
+
+    Returns
+    -------
+    df : pd.DataFrame
+        Indexed by frequency, level, polarity, t0 (s re. the start of the
+        recording) and segment (see `segments`), in time order, with one
+        `{band} peak` column (V) per band.
+    '''
+    df = pd.read_csv(filename)
+    index = [c for c in ['frequency', 'level', 'polarity', 't0', 'segment'] if c in df]
+    return df.set_index(index)
 
 
 @ensure_suffix(SUFFIXES['stimulus_waveforms'])

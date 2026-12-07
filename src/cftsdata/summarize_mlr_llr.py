@@ -29,6 +29,7 @@ EXPECTED_SUFFIXES = [
     SUFFIXES['abr_segment_noise_power'],
     SUFFIXES['mlr_segment_noise_power'],
     SUFFIXES['llr_segment_noise_power'],
+    SUFFIXES['trial_peaks'],
     'waveforms.pdf',
     SUFFIXES['processing_settings'],
 ]
@@ -193,6 +194,27 @@ def segment_averages(filtered, grouping):
     return average, noise
 
 
+def trial_peaks(peaks):
+    '''
+    Combine the per-trial peaks of each band into one table in time order
+
+    Parameters
+    ----------
+    peaks : dict
+        For each band, a Series of the peak absolute value (V) of each filtered
+        trial, indexed by trial (frequency, level, polarity, t0 and, if
+        segmented, segment).
+
+    Returns
+    -------
+    df : pd.DataFrame
+        One row per trial, sorted by onset (`t0`), with the index as columns
+        and one `{band} peak` column per band.
+    '''
+    df = pd.DataFrame({f'{k} peak': v for k, v in peaks.items()})
+    return df.reset_index().sort_values('t0', ignore_index=True)
+
+
 def run_info(filename):
     '''
     Information about the processing run common to all settings files
@@ -211,7 +233,8 @@ def run_info(filename):
 def load_epochs(fh, average=True, reject_threshold=None,
                 reject_mode='absolute value', reject_filter=None,
                 averages=None, offset=-100e-3, duration=400e-3, target_fs=10e3,
-                filters=None, return_noise=False, n_segments=None):
+                filters=None, return_noise=False, n_segments=None,
+                return_trial_peaks=False):
     '''
     Load MLR/LLR epochs and extract the ABR, MLR and LLR bands
 
@@ -241,6 +264,13 @@ def load_epochs(fh, average=True, reject_threshold=None,
     in time (see `assign_segments`), and the average and noise power of each
     segment are returned for each band (see `segment_averages`).
 
+    If `return_trial_peaks` is True (requires `return_noise`), also return the
+    peak absolute value of every trial in each band, over the full epoch
+    (see `trial_peaks`). The ABR-band peak is the quantity artifact reject
+    tests (with the default `reject_filter`), so the fraction of trials over a
+    threshold estimates how active the animal was, at any threshold, whether
+    or not reject was applied here.
+
     Returns
     -------
     result : dict
@@ -250,11 +280,15 @@ def load_epochs(fh, average=True, reject_threshold=None,
     segments : dict
         Only if `n_segments`. For each band in `filters`, a tuple of the
         segment averages and their noise power.
+    peaks : pd.DataFrame
+        Only if `return_trial_peaks`. One row per trial, one column per band.
     '''
     if return_noise and not average:
         raise ValueError('return_noise requires average')
     if n_segments is not None and not return_noise:
         raise ValueError('n_segments requires return_noise')
+    if return_trial_peaks and not return_noise:
+        raise ValueError('return_trial_peaks requires return_noise')
     if filters is None:
         filters = FILTERS
     if reject_filter is None:
@@ -293,6 +327,7 @@ def load_epochs(fh, average=True, reject_threshold=None,
     result = {'raw': epochs}
     noise = {}
     segments = {}
+    peaks = {}
     for name, f in filters.items():
         if return_noise:
             # Average and noise power from the same filtered trials.
@@ -305,15 +340,20 @@ def load_epochs(fh, average=True, reject_threshold=None,
             noise[name] = band_noise
             if n_segments is not None:
                 segments[name] = segment_averages(filtered, grouping)
+            if return_trial_peaks:
+                peaks[name] = filtered.abs().max(axis=1)
         else:
             # Filtering the average is much cheaper than filtering every trial
             # and gives the same result, since filtering is linear.
             result[name] = bandpass(epochs, f['order'], f['band'])
-    if n_segments is not None:
-        return result, noise, segments
+    output = [result]
     if return_noise:
-        return result, noise
-    return result
+        output.append(noise)
+    if n_segments is not None:
+        output.append(segments)
+    if return_trial_peaks:
+        output.append(trial_peaks(peaks))
+    return output[0] if len(output) == 1 else tuple(output)
 
 
 def plot_epochs(epochs, filters=None):
@@ -345,7 +385,8 @@ def plot_epochs(epochs, filters=None):
 def process_file(filename, manager):
     with manager.create_cb() as cb:
         fh = abr.load(filename)
-        epochs, noise, segments = load_epochs(fh, return_noise=True, **EPOCH_SETTINGS)
+        epochs, noise, segments, peaks = load_epochs(
+            fh, return_noise=True, return_trial_peaks=True, **EPOCH_SETTINGS)
         figure = plot_epochs(epochs, EPOCH_SETTINGS['filters'])
 
         settings = {
@@ -370,6 +411,14 @@ def process_file(filename, manager):
             'segments': 'trials of each frequency and level split into '
                         'n_segments consecutive runs by onset (t0); average '
                         'and noise power saved for each',
+            'trial_peaks': 'peak absolute value of each trial in each band '
+                           'over the full epoch; the ABR band is the '
+                           'artifact reject criterion',
+            # Artifact reject used during acquisition, for comparison with
+            # the trial peaks. Not applied here unless `reject_threshold` is
+            # set.
+            'acquisition_reject_threshold': fh.get_setting_default('reject_threshold', None),
+            'acquisition_reject_mode': fh.get_setting_default('reject_mode', 'absolute value'),
         }
 
         for k, v in epochs.items():
@@ -379,6 +428,7 @@ def process_file(filename, manager):
         for k, (seg_average, seg_noise) in segments.items():
             manager.save_dataframe(seg_average, SUFFIXES[f'{k.lower()}_segment_waveforms'])
             manager.save_dataframe(seg_noise, SUFFIXES[f'{k.lower()}_segment_noise_power'])
+        manager.save_dataframe(peaks, SUFFIXES['trial_peaks'], index=False)
         manager.save_fig(figure, 'waveforms.pdf')
         manager.save_dict(settings, SUFFIXES['processing_settings'])
 
