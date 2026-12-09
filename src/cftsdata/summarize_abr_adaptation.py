@@ -13,7 +13,9 @@ Each step is a separate function so that they can be used on their own, e.g.:
 
     fh = abr_adaptation.load(filename)
     trains = s.get_trains(fh)
-    trains, valid = s.reject_trains(trains, fh.get_setting('reject_threshold'))
+    threshold = fh.get_setting('reject_threshold')
+    mode = fh.get_setting_default('reject_mode', 'absolute value')
+    trains, valid = s.reject_trains(trains, threshold, mode)
     repeats = fh.cut_repeats(trains)
     repeat_mean = s.average(repeats)
     s.plot_repeat_overlay(repeat_mean)
@@ -40,7 +42,9 @@ from psidata.manager import add_default_options, process_files
 from . import abr_adaptation
 from .abr import freq_to_label
 from .loaders.abr_adaptation import SUFFIXES
-from .summarize_abr import _get_epochs, eeg_spectrum, plot_eeg_spectrum
+from .summarize_abr import (_get_epochs, average_epochs, eeg_spectrum,
+                            limit_epochs, plot_eeg_spectrum, reject_epochs)
+from .summarize_abr import trial_info as _trial_info
 
 
 COLUMNS = ['frequency', 'level', 'polarity']
@@ -90,28 +94,11 @@ def get_trains(fh, offset=-1e-3, repeat_duration=10e-3,
                        downsample=downsample, cb=cb)
 
 
-def reject_trains(trains, reject_threshold):
-    '''
-    Reject trains that exceed the threshold anywhere in the train
-
-    Returns
-    -------
-    trains : pd.DataFrame
-        The trains that were kept.
-    valid : pd.Series
-        True for each train that was kept, indexed by train.
-    '''
-    valid = (np.abs(trains) < reject_threshold).all(axis=1)
-    return trains.loc[valid], valid
-
-
 def limit_trains(trains, n):
     '''
     Keep the first `n` trains of each condition (half of each polarity)
     '''
-    n = int(np.floor(n / 2))
-    return trains.groupby(COLUMNS, group_keys=False) \
-        .apply(lambda x: x.iloc[:n])
+    return limit_epochs(trains, n, COLUMNS)
 
 
 def trial_info(trains, valid):
@@ -125,26 +112,15 @@ def trial_info(trains, valid):
     valid : pd.Series
         Reject mask returned by `reject_trains`.
     '''
-    return pd.DataFrame({
-        'epoch_n': trains.groupby(CONDITIONS).size(),
-        'epoch_reject_ratio': 1 - valid.groupby(CONDITIONS).mean(),
-    })
+    return _trial_info(trains, valid, CONDITIONS)
 
 
-def average(epochs):
-    '''
-    Average across trains
+#: Reject trains that exceed the threshold anywhere in the train (as they are
+#: during acquisition).
+reject_trains = reject_epochs
 
-    Works for both trains and repeats. The two polarities are averaged
-    separately and then together so that each polarity is weighted equally
-    (cancelling the stimulus artifact) even if the number of trains differ.
-    '''
-    grouping = [n for n in epochs.index.names if n != 't0']
-    mean = epochs.groupby(grouping).mean()
-    if 'polarity' in grouping:
-        grouping.remove('polarity')
-        mean = mean.groupby(grouping).mean()
-    return mean
+#: Average across trains (or repeats), weighting each polarity equally.
+average = average_epochs
 
 
 ################################################################################
@@ -322,7 +298,8 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
             trains.columns = trains.columns - latency_correction
 
         reject_threshold = fh.get_setting('reject_threshold', reconcile='last')
-        trains, valid = reject_trains(trains, reject_threshold)
+        reject_mode = fh.get_setting_default('reject_mode', 'absolute value')
+        trains, valid = reject_trains(trains, reject_threshold, reject_mode)
         if n_epochs is not None:
             trains = limit_trains(trains, n_epochs)
         info = trial_info(trains, valid)

@@ -51,11 +51,11 @@ def _get_filter(fh):
 
 
 def _get_epochs(fh, offset, duration, filter_settings, reject_ratio=None,
-                downsample=None, cb=None):
+                downsample=None, cb=None, columns=COLUMNS):
     # We need to do the rejects in this code so that we can obtain the
     # information for generating the CSV files. Set both reject_threshold and
     # averages to None to ensure that all acquired trials are returned.
-    kwargs = {'offset': offset, 'duration': duration, 'columns': COLUMNS,
+    kwargs = {'offset': offset, 'duration': duration, 'columns': columns,
               'reject_threshold': None, 'averages': None, 'downsample':
               downsample, 'cb': cb}
 
@@ -77,6 +77,73 @@ def _get_epochs(fh, offset, duration, filter_settings, reject_ratio=None,
     order = filter_settings['order']
     kwargs.update({'filter_lb': lb, 'filter_ub': ub, 'filter_order': order})
     return fh.get_epochs_filtered(**kwargs)
+
+
+def reject_epochs(epochs, reject_threshold, reject_mode='absolute value'):
+    '''
+    Reject epochs that exceed the threshold (see `cftsdata.abr.reject_mask`)
+
+    Use the reject mode saved in the file (`ABRFile.get_setting_default(
+    'reject_mode', 'absolute value')`) to match acquisition.
+
+    Returns
+    -------
+    epochs : pd.DataFrame
+        The epochs that were kept.
+    valid : pd.Series
+        True for each epoch that was kept, indexed by epoch.
+    '''
+    valid = abr.reject_mask(epochs, reject_threshold, reject_mode)
+    return epochs.loc[valid], valid
+
+
+def limit_epochs(epochs, n, columns=COLUMNS):
+    '''
+    Keep the first `n` epochs of each condition (half of each polarity)
+
+    Parameters
+    ----------
+    columns : list of str
+        Index levels that define a condition, including `polarity`.
+    '''
+    n = int(np.floor(n / 2))
+    return epochs.groupby(columns, group_keys=False) \
+        .apply(lambda x: x.iloc[:n])
+
+
+def trial_info(epochs, valid, conditions):
+    '''
+    Number of epochs averaged and fraction rejected for each condition
+
+    Parameters
+    ----------
+    epochs : pd.DataFrame
+        Epochs that were averaged.
+    valid : pd.Series
+        Reject mask returned by `reject_epochs`.
+    conditions : list of str
+        Index levels that define a condition (polarities pooled).
+    '''
+    return pd.DataFrame({
+        'epoch_n': epochs.groupby(conditions).size(),
+        'epoch_reject_ratio': 1 - valid.groupby(conditions).mean(),
+    })
+
+
+def average_epochs(epochs):
+    '''
+    Average across epochs
+
+    The two polarities are averaged separately and then together so that each
+    polarity is weighted equally (cancelling the stimulus artifact) even if
+    the number of epochs differ.
+    '''
+    grouping = [n for n in epochs.index.names if n != 't0']
+    mean = epochs.groupby(grouping).mean()
+    if 'polarity' in grouping:
+        grouping.remove('polarity')
+        mean = mean.groupby(grouping).mean()
+    return mean
 
 
 def add_trial(epochs):

@@ -58,6 +58,153 @@ def acoustic_delay(filename):
     '''
     return FREEFIELD_DELAY if 'freefield' in Path(filename).name else 0.0
 
+#: Largest fraction of a sample a segment may be shifted by when cutting it out
+#: of a longer epoch (see `cut_segments`) before we warn.
+SAMPLE_TOLERANCE = 0.01
+
+
+def epochs_fs(epochs):
+    '''
+    Sampling rate of a DataFrame of epochs (one column per timepoint)
+
+    psidata stores the rate in `attrs`, but not every pandas operation
+    preserves it, so we fall back to the spacing of the timepoints.
+    '''
+    if 'fs' in epochs.attrs:
+        return epochs.attrs['fs']
+    return 1 / np.diff(epochs.columns.values).mean()
+
+
+def choose_downsample(fs, times, target_fs):
+    '''
+    Choose a decimation factor that keeps the given times on whole samples
+
+    Stimuli within an epoch (e.g., the bursts in an ABR adaptation train or
+    the probe in a forward-masking trial) start a whole number of samples
+    after the start of the epoch at the acquisition rate. After decimation,
+    they are only on whole samples if the decimation factor divides that
+    number. Otherwise, each segment would have to be shifted by a fraction of
+    a sample to cut it out of the epoch.
+
+    Parameters
+    ----------
+    fs : float
+        Sampling rate of the EEG.
+    times : {float, sequence of float}
+        Time(s), in seconds, re. the start of the epoch, that have to stay on
+        whole samples (e.g., the time between bursts or the probe onsets).
+    target_fs : float
+        The lowest acceptable sampling rate after decimation.
+
+    Returns
+    -------
+    downsample : int
+        The largest factor that does not drop the rate below `target_fs` and
+        keeps every time on whole samples (1 if there is none).
+    '''
+    s_times = np.atleast_1d(times) * fs
+    for q in range(max(1, int(fs // target_fs)), 0, -1):
+        if np.all(np.abs(s_times / q - np.round(s_times / q)) < SAMPLE_TOLERANCE):
+            return q
+    return 1
+
+
+def cut_segments(epochs, onsets, offset, duration):
+    '''
+    Cut segments out of longer epochs
+
+    Parameters
+    ----------
+    epochs : pd.DataFrame
+        One row per epoch, one column per timepoint (in seconds re. the start
+        of the stimulus that the epoch is locked to).
+    onsets : array
+        Onset of each segment, in seconds, on the time axis of `epochs`.
+        Either 1D (the same onsets are cut out of every epoch) or 2D with one
+        row per epoch.
+    offset : float
+        Start of each segment, in seconds, relative to its onset. Must not be
+        earlier than the start of the epochs.
+    duration : float
+        Duration of each segment, in seconds.
+
+    Returns
+    -------
+    segments : array
+        Shape (epochs, onsets per epoch, samples).
+    t : array
+        Time of each sample, in seconds, re. segment onset.
+    '''
+    fs = epochs_fs(epochs)
+    t_start = epochs.columns.values[0]
+    n_samples = int(round(duration * fs))
+    t = np.arange(n_samples) / fs + offset
+
+    # Exact (fractional) sample at which each segment starts in the epoch.
+    lb_exact = (np.asarray(onsets, dtype=float) + offset - t_start) * fs
+    lb = np.round(lb_exact).astype('i')
+    if lb.size:
+        shift = np.abs(lb_exact - lb).max()
+        if shift > SAMPLE_TOLERANCE:
+            log.warning('Segments are shifted by up to %.2f samples to cut '
+                        'them from the epochs. Choose a sampling rate at which '
+                        'the onsets are whole samples (see '
+                        '`choose_downsample`).', shift)
+        if lb.min() < 0:
+            raise ValueError('Segment offset is earlier than the start of the '
+                             'epoch')
+        if (lb.max() + n_samples) > epochs.shape[1]:
+            raise ValueError('Epoch is too short for the requested segment '
+                             'duration')
+
+    lb = np.broadcast_to(np.atleast_2d(lb), (len(epochs), lb.shape[-1]))
+    i = lb[..., np.newaxis] + np.arange(n_samples)
+    rows = np.arange(len(epochs))[:, np.newaxis, np.newaxis]
+    return epochs.values[rows, i], t
+
+
+def reject_mask(epochs, reject_threshold, reject_mode='absolute value'):
+    '''
+    True for each epoch that passes the artifact reject
+
+    The criteria match those applied during acquisition by
+    `psiaudio.pipeline.reject_epochs`.
+
+    Parameters
+    ----------
+    epochs : pd.DataFrame
+        One row per epoch, one column per timepoint.
+    reject_threshold : float
+        Epochs at or above the threshold are rejected.
+    reject_mode : {'absolute', 'absolute value', 'amplitude'}
+        'absolute' and 'absolute value' (as the experiment saves it) reject
+        epochs whose peak absolute value exceeds the threshold. 'amplitude'
+        rejects epochs whose peak-to-peak amplitude exceeds the threshold.
+    '''
+    if reject_mode in ('absolute', 'absolute value'):
+        return epochs.abs().max(axis=1) < reject_threshold
+    if reject_mode == 'amplitude':
+        return (epochs.max(axis=1) - epochs.min(axis=1)) < reject_threshold
+    raise ValueError(f'Unsupported reject mode "{reject_mode}"')
+
+
+def _find_output_fs(node, name):
+    '''
+    Find the sampling rate of the named output in the IO configuration
+    '''
+    if isinstance(node, dict):
+        if node.get('name') == name and 'fs' in node:
+            return node['fs']
+        children = node.values()
+    elif isinstance(node, list):
+        children = node
+    else:
+        return None
+    for child in children:
+        if (fs := _find_output_fs(child, name)) is not None:
+            return fs
+    return None
+
 
 MERGE_PATTERN = \
     r'\g<date>-* ' \
@@ -119,6 +266,27 @@ class ABRFile(Recording):
             'click' or 'tone' depending on stimulus used.
         '''
         return 'click' if '_io_click' in self.base_path.stem else 'tone'
+
+    @property
+    def output_fs(self):
+        '''
+        Sampling rate of the output the stimuli were played through
+
+        Falls back to the sampling rate of the EEG if the output cannot be
+        found in the IO configuration.
+        '''
+        try:
+            io = json.load(self._store._get_text_stream('io.json'))
+        except Exception:
+            log.warning('Could not load the IO configuration. Assuming the '
+                        'output is sampled at the EEG rate.')
+            return self.eeg.fs
+        fs = _find_output_fs(io.get('output', {}), 'target')
+        if fs is None:
+            log.warning('Could not find the target output. Assuming the '
+                        'output is sampled at the EEG rate.')
+            return self.eeg.fs
+        return fs
 
     @property
     @lru_cache(maxsize=MAXSIZE)
@@ -280,16 +448,7 @@ class ABRFile(Recording):
         if np.isinf(reject_threshold):
             return result
 
-        # 'absolute' is the default in the method signatures; the experiment
-        # saves 'absolute value'. The criteria match those applied during
-        # acquisition by `psiaudio.pipeline.reject_epochs`.
-        if reject_mode in ('absolute', 'absolute value'):
-            m = result.abs().max(axis=1) < reject_threshold
-        elif reject_mode == 'amplitude':
-            m = (result.max(axis=1) - result.min(axis=1)) < reject_threshold
-        else:
-            raise ValueError(f'Unsupported reject mode "{reject_mode}"')
-        return result.loc[m]
+        return result.loc[reject_mask(result, reject_threshold, reject_mode)]
 
     def _apply_n(self, result, averages):
         '''

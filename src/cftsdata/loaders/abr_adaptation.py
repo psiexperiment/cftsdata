@@ -6,7 +6,7 @@ import json
 import pandas as pd
 
 from ..abr import ABRStim
-from ._util import ensure_suffix
+from ._util import ensure_suffix, read_waveforms, select_levels
 
 
 SUFFIXES = {
@@ -33,18 +33,8 @@ def _code_click(df):
     return df
 
 
-def _select(df, **levels):
-    for name, value in levels.items():
-        if value is not None:
-            df = df.xs(value, level=name, drop_level=False)
-    return df
-
-
 def _read_waveforms(filename, index_col):
-    df = pd.read_csv(filename, index_col=index_col)
-    df.columns = df.columns.astype('float')
-    df.columns.name = 'time'
-    return _code_click(df)
+    return _code_click(read_waveforms(filename, index_col))
 
 
 @ensure_suffix(SUFFIXES['waveforms'])
@@ -71,7 +61,7 @@ def waveforms(filename, frequency=None, level=None, repeat=None):
         `cftsdata.util.to_long` for long format.
     '''
     df = _read_waveforms(filename, [0, 1, 2])
-    return _select(df, frequency=frequency, level=level, repeat=repeat)
+    return select_levels(df, frequency=frequency, level=level, repeat=repeat)
 
 
 @ensure_suffix(SUFFIXES['train_waveforms'])
@@ -86,7 +76,7 @@ def train_waveforms(filename, frequency=None, level=None):
         (in seconds re. the start of the train).
     '''
     df = _read_waveforms(filename, [0, 1])
-    return _select(df, frequency=frequency, level=level)
+    return select_levels(df, frequency=frequency, level=level)
 
 
 @ensure_suffix(SUFFIXES['trials'])
