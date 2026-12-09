@@ -357,7 +357,10 @@ def test_check_microphone_onsets_between_samples():
 def test_check_eeg_flags():
     fs = 1000
     y = np.random.default_rng(0).normal(size=fs * 100)
-    y[30 * fs:30 * fs + 300] *= 20   # short artifact in trial 3
+    # Short artifact in trial 3: raises its 1 s window by about 12 dB (over
+    # max_window_db) but the trial's RMS by only about 4 dB (under
+    # max_trial_db), so it is an artifact rather than a noisy trial.
+    y[30 * fs:30 * fs + 200] *= 9
     y[50 * fs:60 * fs] *= 3          # noisy trial 5
     events = pd.DataFrame({'trial_index': range(10),
                            'onset': np.arange(10) * 10.0})
@@ -451,6 +454,9 @@ def test_process_file(recording):
     envelope = loaders.trf.trf(path / 'TRF envelope.csv', 'envelope')
     # The EEG follows the envelope by 50 ms
     assert envelope['mean'].idxmax() == pytest.approx(0.05, abs=0.005)
+    # No weight piled up in the edge lags (as when the regressor kept the
+    # slow content the EEG's band-pass removed)
+    assert envelope['mean'].loc[:0].abs().max() < 0.2 * envelope['mean'].max()
     assert summary['analyses']['envelope']['z_null'] > 5
     assert 'r_minus_baseline' in summary['analyses']['spectrogram']
 

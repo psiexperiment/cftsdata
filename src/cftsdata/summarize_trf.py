@@ -23,7 +23,10 @@ What it does
    output's sample grid (e.g., 100 kHz), so they generally fall between the
    samples of an analysis (e.g., 10 kHz); rounding them would shift each
    trial by a different amount (up to half a sample).
-3. Decimates the EEG and band-pass filters it (zero-phase) for each analysis.
+3. Decimates the EEG and band-pass filters it (zero-phase) for each
+   analysis, and filters the regressors the same way, so that the TRF isn't
+   asked to predict content the EEG's filter removed (which it would fit in
+   the edge lags).
 4. Fits the TRF with ridge regression (`mne.decoding.ReceptiveField` with
    `TimeDelayingRidge`, which builds the lagged covariance by FFT, so it
    copes with hours of data at a high sampling rate). The ridge parameter is
@@ -1298,17 +1301,21 @@ def process_file(filename, manager, stim_root, analyses=None, use_mic=True):
             i0, i1 = int(round(t_start * fs)), int(round(t_end * fs))
             y = zscore(y_full[i0:i1])
 
-            def crop(regressors):
-                return {k: v[i0:i1] for k, v in regressors.items()}
+            def prepare(regressors):
+                # Filtered as the EEG is, then cropped. Content the EEG's
+                # filter removed (e.g., below 1 Hz) can't be predicted, and
+                # left in the regressor the fit puts it in the edge lags.
+                return {k: bandpass(v, fs, settings['eeg_band'])[i0:i1]
+                        for k, v in regressors.items()}
 
-            regressors = crop(build_regressors(complete, load_stim,
-                                               len(y_full), settings))
+            regressors = prepare(build_regressors(complete, load_stim,
+                                                  len(y_full), settings))
             if settings.get('multivariate', False):
                 # Univariate baseline for the multivariate TRF
                 baseline_settings = {**settings, 'feature': 'envelope'}
-                baseline = crop(build_regressors(complete, load_stim,
-                                                 len(y_full),
-                                                 baseline_settings))
+                baseline = prepare(build_regressors(complete, load_stim,
+                                                    len(y_full),
+                                                    baseline_settings))
                 trf_plots.append(run_mtrf(name, settings, regressors, y,
                                           acoustic_delay or 0, manager,
                                           summary, baseline))
