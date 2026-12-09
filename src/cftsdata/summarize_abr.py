@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 from functools import partial
 from math import ceil
+import inspect
 import json
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -97,7 +98,13 @@ def add_trial(epochs):
     return epochs.groupby(levels, group_keys=False).apply(number_trials)
 
 
-def plot_waveforms_cb(epochs_mean, filename, name):
+def plot_waveforms_cb(epochs_mean, filename, name, delay=0):
+    '''
+    Waterfall plot of the average waveforms, one panel per frequency
+
+    If `delay` (s, the extra acoustic delay re. the in-ear coupler) is not 0, a dotted line
+    marks when the sound reaches the ear, the in-ear equivalent of time 0.
+    '''
     epochs_mean = epochs_mean.reset_index(['epoch_n', 'epoch_reject_ratio'], drop=True)
     grouped = epochs_mean.groupby('frequency')
     n_panels = len(grouped)
@@ -106,7 +113,12 @@ def plot_waveforms_cb(epochs_mean, filename, name):
     # array of axes. So, we get a 2D array and then extract the first row.
     figure, axes = plt.subplots(1, n_panels, figsize=(6*n_panels, 8.5), squeeze=False)
     for ax, (frequency, data) in zip(axes[0], grouped):
-        waterfall_plot(ax, data)
+        # Times are saved in s; plot them in ms.
+        waterfall_plot(ax, data, x_transform=lambda t: t * 1e3)
+        if delay:
+            ax.axvline(delay * 1e3, color='k', ls=':', lw=1)
+            ax.text(delay * 1e3, 0.01, f' sound at ear ({delay * 1e3:.2f} ms)\n in-ear equivalent of 0 ms',
+                    transform=ax.get_xaxis_transform(), va='bottom', ha='left', fontsize=8)
         if isinstance(frequency, str):
             ax.set_title(frequency.capitalize())
         else:
@@ -169,7 +181,8 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
                  filter_settings='saved', n_epochs='saved',
                  target_fs=12.5e3, analysis_window=None, latency_correction=0,
                  gain_correction=1, debug_mode=False,
-                 plot_waveforms_cb=plot_waveforms_cb, eeg_duration=2.5):
+                 plot_waveforms_cb=plot_waveforms_cb, eeg_duration=2.5,
+                 delay=None):
     '''
     Extract ABR epochs, filter and save result to CSV files
 
@@ -219,6 +232,12 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
     eeg_duration : float
         Duration, in seconds, of EEG to analyze for RMS and PSD (useful for
         validating settings on amplifier).
+    delay : float or None
+        Extra acoustic delay (s) re. the in-ear coupler. The epoch is extended
+        by this much so the waveforms (and the waterfall plot) cover the same
+        part of the response as in-ear. Times are unchanged (re. the
+        electrical stimulus onset). If None, chosen from the paradigm (see
+        `cftsdata.abr.acoustic_delay`).
     '''
     settings = locals()
     filename = Path(filename)
@@ -228,6 +247,11 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
     settings.pop('plot_waveforms_cb')
     settings['filename'] = str(settings['filename'])
     settings['creation_time'] = dt.datetime.now().isoformat()
+    if delay is None:
+        delay = abr.acoustic_delay(filename)
+    settings['delay'] = delay
+    duration = duration + delay
+    settings['epoch_duration'] = duration
 
     fh = abr.load(filename)
     if len(fh.erp_metadata) == 0:
@@ -310,10 +334,16 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
         cb(0.85)
 
         if plot_waveforms_cb is not None:
+            kwargs = {}
+            # Callbacks written before `delay` was added take three arguments.
+            params = inspect.signature(plot_waveforms_cb).parameters.values()
+            if any(p.name == 'delay' or p.kind == p.VAR_KEYWORD for p in params):
+                kwargs['delay'] = delay
             plot_waveforms_cb(
                 epoch_mean,
                 manager.get_proc_filename('ABR waveforms.pdf'),
-                filename.stem
+                filename.stem,
+                **kwargs
             )
 
         eeg_psd, eeg_rms = eeg_spectrum(fh, eeg_duration)

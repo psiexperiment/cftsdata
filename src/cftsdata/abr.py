@@ -39,6 +39,26 @@ from psidata.api import Recording
 MAXSIZE = 1024
 
 
+# Extra delay (s) of the sound at the ear from the free-field speaker, re. the in-ear
+# coupler, for which `pst_range` and the epoch were chosen. Measured on the same time base
+# as the EEG (stimulus onset to microphone, same DAQ):
+# * Free-field: the monitor microphone, at about the animal's distance from the speaker,
+#   picks up the 80 dB click 1.85 ms after onset (peak 1.92 ms); the same within 0.01 ms in
+#   four sessions (G020-2, G024-2, G024-3; Sept. 2026).
+# * In-ear: the calibration chirp reaches the probe microphone 0.87 ms after the output
+#   (cross-correlation; G024-3, 2026-10-02, both ears). This includes the probe tube, so the
+#   delay at the eardrum is slightly shorter and the true difference slightly larger.
+FREEFIELD_DELAY = 1.0e-3
+
+
+def acoustic_delay(filename):
+    '''
+    Extra acoustic delay (s) for a dataset: `FREEFIELD_DELAY` for free-field paradigms
+    (`freefield` in the dataset name), else 0.
+    '''
+    return FREEFIELD_DELAY if 'freefield' in Path(filename).name else 0.0
+
+
 MERGE_PATTERN = \
     r'\g<date>-* ' \
     r'\g<experimenter> ' \
