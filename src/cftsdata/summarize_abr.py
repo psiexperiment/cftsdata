@@ -1,6 +1,5 @@
 import logging
 log = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
 
 import argparse
 import datetime as dt
