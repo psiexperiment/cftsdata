@@ -28,6 +28,7 @@ dynamic = ["version"]
 [project.optional-dependencies]
 docs = ["sphinx", "sphinx_rtd_theme", "pygments-enaml"]
 test = ["pytest", "pytest-console-scripts"]
+trf = ["mne", "scikit-learn", "soundfile"]
 
 [project.scripts]
 cfts-zip-unrated-abr-data = "cftsdata.postprocess:zip_unrated_abr_data"
@@ -52,6 +53,7 @@ summarize-valero-memr-th = "cftsdata.summarize_memr_th:main_valero_th"
 summarize-sweep-memr = "cftsdata.summarize_memr:main_sweep"
 summarize-sweep-memr-th = "cftsdata.summarize_memr_sweep_th:main_sweep"
 summarize-noise-exposure = "cftsdata.summarize_noise_exposure:main"
+summarize-trf = "cftsdata.summarize_trf:main"
 
 [build-system]
 requires = ["setuptools>=61.2", "wheel", "setuptools_scm[toml]>=3.4.3"]
