@@ -117,7 +117,8 @@ def _panels(waveforms):
     alone = waveforms.loc[alone_mask]
 
     def get_alone(probe_level):
-        a = alone.xs(probe_level, level='probe_level', drop_level=False)
+        a = alone.loc[alone.index.get_level_values('probe_level') ==
+                      probe_level]
         return a if len(a) else None
 
     if len(masked) == 0:
@@ -302,7 +303,7 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
         raise IOError('No data in file')
 
     md = fh.erp_metadata.iloc[:1].to_dict('records')[0]
-    for column in COLUMNS + ['masker_polarity', 'probe_polarity', 't0']:
+    for column in COLUMNS + ['masker_polarity', 't0']:
         md.pop(column, None)
     masker_duration = fh.get_setting('masker_duration')
     title = stimulus_title(md)

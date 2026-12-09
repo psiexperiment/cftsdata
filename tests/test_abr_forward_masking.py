@@ -130,7 +130,10 @@ def test_erp_metadata_renamed(recording):
     for name in ['gap', 'masker_level', 'masker_frequency', 'masker_duration',
                  'probe_level', 'probe_duration', 'polarity']:
         assert name in md
-    assert (md['polarity'] == md['probe_polarity']).all()
+    # The masker and probe polarity flip together: a single column.
+    assert 'masker_polarity' not in md
+    assert 'probe_polarity' not in md
+    assert set(md['polarity']) == {-1, 1}
     assert fh.get_setting('masker_duration') == MASKER_DURATION
 
 

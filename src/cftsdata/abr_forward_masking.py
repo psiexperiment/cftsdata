@@ -15,8 +15,8 @@ starting at probe onset so that the responses at different gaps line up.
 The metadata columns are renamed (see `ABRForwardMaskingFile.erp_metadata`):
 `target_forward_masking_gap` becomes `gap`, `target_masker_tone_level`
 becomes `masker_level`, `target_probe_duration` becomes `probe_duration` and
-so on. The masker and probe polarities flip together, so `polarity` is the
-probe's.
+so on. The masker and probe polarities flip together, so they are a single
+`polarity` column.
 
 Example
 -------
@@ -98,11 +98,17 @@ class ABRForwardMaskingFile(ABRFile):
         There is one row for each trial (masker onset at `t0`). The masker and
         probe settings are renamed to `masker_{name}` and `probe_{name}` (e.g.,
         `masker_level`, `masker_duration` and `probe_frequency`) and the gap
-        to `gap`. `polarity` is the polarity of the probe (the masker flips
-        with it).
+        to `gap`. The paradigm flips the masker and probe polarity together,
+        so they are saved as a single `polarity` column (so that the
+        polarities are pooled when averaging). Should they ever differ, the
+        masker's is kept as `masker_polarity`.
         '''
         data = self.__getattr__('erp_metadata').rename(columns=_rename)
-        data['polarity'] = data['probe_polarity']
+        data = data.rename(columns={'probe_polarity': 'polarity'})
+        if (data['masker_polarity'] == data['polarity']).all():
+            data = data.drop(columns='masker_polarity')
+        else:
+            log.warning('Masker and probe polarity differ. Keeping both.')
         return data
 
     @property
