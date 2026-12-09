@@ -27,60 +27,14 @@ Example
 import logging
 log = logging.getLogger(__name__)
 
-import json
-
 import numpy as np
 import pandas as pd
 
-from .abr import ABRFile
-
-
-#: Largest fraction of a sample a repeat may be shifted by when cutting it out
-#: of the train before we warn.
-SAMPLE_TOLERANCE = 0.01
-
-
-def epochs_fs(epochs):
-    '''
-    Sampling rate of a DataFrame of epochs (one column per timepoint)
-
-    psidata stores the rate in `attrs`, but not every pandas operation
-    preserves it, so we fall back to the spacing of the timepoints.
-    '''
-    if 'fs' in epochs.attrs:
-        return epochs.attrs['fs']
-    return 1 / np.diff(epochs.columns.values).mean()
-
-
-def choose_downsample(fs, period, target_fs):
-    '''
-    Choose a decimation factor that keeps the repeats on whole samples
-
-    The bursts in a train are a whole number of samples apart at the
-    acquisition rate. After decimation, they are only on whole samples if the
-    decimation factor divides that number. Otherwise, each repeat would have
-    to be shifted by a fraction of a sample to cut it out of the train.
-
-    Parameters
-    ----------
-    fs : float
-        Sampling rate of the EEG.
-    period : float
-        Time between bursts, in seconds.
-    target_fs : float
-        The lowest acceptable sampling rate after decimation.
-
-    Returns
-    -------
-    downsample : int
-        The largest factor that does not drop the rate below `target_fs` and
-        keeps the repeats on whole samples (1 if there is none).
-    '''
-    s_period = period * fs
-    for q in range(max(1, int(fs // target_fs)), 0, -1):
-        if abs(s_period / q - round(s_period / q)) < SAMPLE_TOLERANCE:
-            return q
-    return 1
+# `epochs_fs`, `choose_downsample` and `SAMPLE_TOLERANCE` were defined here
+# before they moved to `abr` (shared with forward masking). They are
+# re-exported so existing code that uses them from here keeps working.
+from .abr import (ABRFile, SAMPLE_TOLERANCE, choose_downsample, cut_segments,
+                  epochs_fs)
 
 
 class ABRAdaptationFile(ABRFile):
@@ -124,27 +78,6 @@ class ABRAdaptationFile(ABRFile):
         Requested rate, in bursts per second
         '''
         return self.get_setting('rate')
-
-    @property
-    def output_fs(self):
-        '''
-        Sampling rate of the output the trains were played through
-
-        Falls back to the sampling rate of the EEG if the output cannot be
-        found in the IO configuration.
-        '''
-        try:
-            io = json.load(self._store._get_text_stream('io.json'))
-        except Exception:
-            log.warning('Could not load the IO configuration. Assuming the '
-                        'output is sampled at the EEG rate.')
-            return self.eeg.fs
-        fs = _find_output_fs(io.get('output', {}), 'target')
-        if fs is None:
-            log.warning('Could not find the target output. Assuming the '
-                        'output is sampled at the EEG rate.')
-            return self.eeg.fs
-        return fs
 
     @property
     def repeat_period(self):
@@ -250,30 +183,8 @@ class ABRAdaptationFile(ABRFile):
             of the train). Columns are time, in seconds, re. burst onset.
         '''
         fs = epochs_fs(trains)
-        t_start = trains.columns.values[0]
-        n_samples = int(round(duration * fs))
-        t = np.arange(n_samples) / fs + offset
-
-        # Exact (fractional) sample at which each repeat starts in the train.
-        lb_exact = (self.repeat_t0 + offset - t_start) * fs
-        lb = np.round(lb_exact).astype('i')
-        shift = np.abs(lb_exact - lb).max()
-        if shift > SAMPLE_TOLERANCE:
-            log.warning('Repeats are shifted by up to %.2f samples to cut them '
-                        'from the train. Choose a sampling rate at which the '
-                        'burst period (%f sec) is a whole number of samples '
-                        '(see `choose_downsample`).', shift,
-                        self.repeat_period)
-        if lb[0] < 0:
-            raise ValueError('Repeat offset is earlier than the start of the '
-                             'train epoch')
-        if (lb[-1] + n_samples) > trains.shape[1]:
-            raise ValueError('Train epoch is too short for the requested '
-                             'repeat duration')
-
-        values = trains.values
-        repeats = np.stack([values[:, i:i+n_samples] for i in lb], axis=1)
-        repeats = repeats.reshape(-1, n_samples)
+        repeats, t = cut_segments(trains, self.repeat_t0, offset, duration)
+        repeats = repeats.reshape(-1, len(t))
 
         index = trains.index.to_frame(index=False)
         index = index.loc[index.index.repeat(self.n_repeats)]
@@ -305,24 +216,6 @@ class ABRAdaptationFile(ABRFile):
         '''
         trains = self.get_trains_filtered(offset, duration, **kwargs)
         return self.cut_repeats(trains, offset, duration)
-
-
-def _find_output_fs(node, name):
-    '''
-    Find the sampling rate of the named output in the IO configuration
-    '''
-    if isinstance(node, dict):
-        if node.get('name') == name and 'fs' in node:
-            return node['fs']
-        children = node.values()
-    elif isinstance(node, list):
-        children = node
-    else:
-        return None
-    for child in children:
-        if (fs := _find_output_fs(child, name)) is not None:
-            return fs
-    return None
 
 
 def load(base_path):

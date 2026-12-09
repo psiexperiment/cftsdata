@@ -6,6 +6,8 @@ Exposed as `cftsdata.loaders.ensure_suffix` for decorating ad-hoc loaders.
 from functools import wraps
 from pathlib import Path
 
+import pandas as pd
+
 
 def ensure_suffix(default_suffix):
     '''
@@ -32,3 +34,34 @@ def ensure_suffix(default_suffix):
         wrapper.suffix = default_suffix
         return wrapper
     return decorator
+
+
+def rewrap(loader, default_suffix):
+    '''
+    Reuse another module's loader for a file saved under a different suffix
+
+    Many summaries save the same kind of file (e.g., the experiment settings or
+    the EEG spectrum) under their own name. This applies `ensure_suffix` with
+    `default_suffix` to the undecorated function behind `loader`.
+    '''
+    return ensure_suffix(default_suffix)(loader.__wrapped__)
+
+
+def read_waveforms(filename, index_col):
+    '''
+    Read waveforms saved one row per condition, one column per timepoint
+    '''
+    df = pd.read_csv(filename, index_col=index_col)
+    df.columns = df.columns.astype('float')
+    df.columns.name = 'time'
+    return df
+
+
+def select_levels(df, **levels):
+    '''
+    Select the rows matching each index level given (None selects all)
+    '''
+    for name, value in levels.items():
+        if value is not None:
+            df = df.xs(value, level=name, drop_level=False)
+    return df

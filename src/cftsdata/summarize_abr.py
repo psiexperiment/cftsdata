@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 from functools import partial
 from math import ceil
+import inspect
 import json
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -50,11 +51,11 @@ def _get_filter(fh):
 
 
 def _get_epochs(fh, offset, duration, filter_settings, reject_ratio=None,
-                downsample=None, cb=None):
+                downsample=None, cb=None, columns=COLUMNS):
     # We need to do the rejects in this code so that we can obtain the
     # information for generating the CSV files. Set both reject_threshold and
     # averages to None to ensure that all acquired trials are returned.
-    kwargs = {'offset': offset, 'duration': duration, 'columns': COLUMNS,
+    kwargs = {'offset': offset, 'duration': duration, 'columns': columns,
               'reject_threshold': None, 'averages': None, 'downsample':
               downsample, 'cb': cb}
 
@@ -78,6 +79,73 @@ def _get_epochs(fh, offset, duration, filter_settings, reject_ratio=None,
     return fh.get_epochs_filtered(**kwargs)
 
 
+def reject_epochs(epochs, reject_threshold, reject_mode='absolute value'):
+    '''
+    Reject epochs that exceed the threshold (see `cftsdata.abr.reject_mask`)
+
+    Use the reject mode saved in the file (`ABRFile.get_setting_default(
+    'reject_mode', 'absolute value')`) to match acquisition.
+
+    Returns
+    -------
+    epochs : pd.DataFrame
+        The epochs that were kept.
+    valid : pd.Series
+        True for each epoch that was kept, indexed by epoch.
+    '''
+    valid = abr.reject_mask(epochs, reject_threshold, reject_mode)
+    return epochs.loc[valid], valid
+
+
+def limit_epochs(epochs, n, columns=COLUMNS):
+    '''
+    Keep the first `n` epochs of each condition (half of each polarity)
+
+    Parameters
+    ----------
+    columns : list of str
+        Index levels that define a condition, including `polarity`.
+    '''
+    n = int(np.floor(n / 2))
+    return epochs.groupby(columns, group_keys=False) \
+        .apply(lambda x: x.iloc[:n])
+
+
+def trial_info(epochs, valid, conditions):
+    '''
+    Number of epochs averaged and fraction rejected for each condition
+
+    Parameters
+    ----------
+    epochs : pd.DataFrame
+        Epochs that were averaged.
+    valid : pd.Series
+        Reject mask returned by `reject_epochs`.
+    conditions : list of str
+        Index levels that define a condition (polarities pooled).
+    '''
+    return pd.DataFrame({
+        'epoch_n': epochs.groupby(conditions).size(),
+        'epoch_reject_ratio': 1 - valid.groupby(conditions).mean(),
+    })
+
+
+def average_epochs(epochs):
+    '''
+    Average across epochs
+
+    The two polarities are averaged separately and then together so that each
+    polarity is weighted equally (cancelling the stimulus artifact) even if
+    the number of epochs differ.
+    '''
+    grouping = [n for n in epochs.index.names if n != 't0']
+    mean = epochs.groupby(grouping).mean()
+    if 'polarity' in grouping:
+        grouping.remove('polarity')
+        mean = mean.groupby(grouping).mean()
+    return mean
+
+
 def add_trial(epochs):
     '''
     This adds trial number on a per-stim-level/frequency basis
@@ -97,7 +165,13 @@ def add_trial(epochs):
     return epochs.groupby(levels, group_keys=False).apply(number_trials)
 
 
-def plot_waveforms_cb(epochs_mean, filename, name):
+def plot_waveforms_cb(epochs_mean, filename, name, delay=0):
+    '''
+    Waterfall plot of the average waveforms, one panel per frequency
+
+    If `delay` (s, the extra acoustic delay re. the in-ear coupler) is not 0, a dotted line
+    marks when the sound reaches the ear, the in-ear equivalent of time 0.
+    '''
     epochs_mean = epochs_mean.reset_index(['epoch_n', 'epoch_reject_ratio'], drop=True)
     grouped = epochs_mean.groupby('frequency')
     n_panels = len(grouped)
@@ -106,7 +180,12 @@ def plot_waveforms_cb(epochs_mean, filename, name):
     # array of axes. So, we get a 2D array and then extract the first row.
     figure, axes = plt.subplots(1, n_panels, figsize=(6*n_panels, 8.5), squeeze=False)
     for ax, (frequency, data) in zip(axes[0], grouped):
-        waterfall_plot(ax, data)
+        # Times are saved in s; plot them in ms.
+        waterfall_plot(ax, data, x_transform=lambda t: t * 1e3)
+        if delay:
+            ax.axvline(delay * 1e3, color='k', ls=':', lw=1)
+            ax.text(delay * 1e3, 0.01, f' sound at ear ({delay * 1e3:.2f} ms)\n in-ear equivalent of 0 ms',
+                    transform=ax.get_xaxis_transform(), va='bottom', ha='left', fontsize=8)
         if isinstance(frequency, str):
             ax.set_title(frequency.capitalize())
         else:
@@ -169,7 +248,8 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
                  filter_settings='saved', n_epochs='saved',
                  target_fs=12.5e3, analysis_window=None, latency_correction=0,
                  gain_correction=1, debug_mode=False,
-                 plot_waveforms_cb=plot_waveforms_cb, eeg_duration=2.5):
+                 plot_waveforms_cb=plot_waveforms_cb, eeg_duration=2.5,
+                 delay=None):
     '''
     Extract ABR epochs, filter and save result to CSV files
 
@@ -219,6 +299,12 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
     eeg_duration : float
         Duration, in seconds, of EEG to analyze for RMS and PSD (useful for
         validating settings on amplifier).
+    delay : float or None
+        Extra acoustic delay (s) re. the in-ear coupler. The epoch is extended
+        by this much so the waveforms (and the waterfall plot) cover the same
+        part of the response as in-ear. Times are unchanged (re. the
+        electrical stimulus onset). If None, chosen from the paradigm (see
+        `cftsdata.abr.acoustic_delay`).
     '''
     settings = locals()
     filename = Path(filename)
@@ -228,6 +314,11 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
     settings.pop('plot_waveforms_cb')
     settings['filename'] = str(settings['filename'])
     settings['creation_time'] = dt.datetime.now().isoformat()
+    if delay is None:
+        delay = abr.acoustic_delay(filename)
+    settings['delay'] = delay
+    duration = duration + delay
+    settings['epoch_duration'] = duration
 
     fh = abr.load(filename)
     if len(fh.erp_metadata) == 0:
@@ -310,10 +401,16 @@ def process_file(filename, manager, offset=-1e-3, duration=10e-3,
         cb(0.85)
 
         if plot_waveforms_cb is not None:
+            kwargs = {}
+            # Callbacks written before `delay` was added take three arguments.
+            params = inspect.signature(plot_waveforms_cb).parameters.values()
+            if any(p.name == 'delay' or p.kind == p.VAR_KEYWORD for p in params):
+                kwargs['delay'] = delay
             plot_waveforms_cb(
                 epoch_mean,
                 manager.get_proc_filename('ABR waveforms.pdf'),
-                filename.stem
+                filename.stem,
+                **kwargs
             )
 
         eeg_psd, eeg_rms = eeg_spectrum(fh, eeg_duration)
