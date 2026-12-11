@@ -15,7 +15,7 @@ soundfile = pytest.importorskip('soundfile')
 zarr = pytest.importorskip('zarr')
 
 from psiaudio.wav_cache import file_sha256
-from psidata.manager import ClassicDatasetManager
+from psidata.manager import ClassicDatasetManager, PsiDataJsonEncoder
 
 from cftsdata import loaders, summarize_trf as st
 from cftsdata import trf
@@ -212,6 +212,53 @@ def test_null_is_below_trf():
     snr, z = st.compare_to_null(st.window_rms(kernel, window),
                                 st.window_rms(null, window))
     assert snr > 10 and z > 10
+
+
+def test_null_floor():
+    # 2 shifts x 50 lags, with magnitudes 1 to 100 (10 times that in band b)
+    # and alternating signs
+    index = pd.MultiIndex.from_product([[1.0, 2.0], np.arange(50) / 100],
+                                       names=['shift', 'lag'])
+    w = np.arange(1, 101) * np.resize([1, -1], 100)
+    null = pd.DataFrame({'a': w, 'b': 10 * w}, index=index)
+    floor = st.null_floor(null, 95)
+    assert floor['a'] == pytest.approx(95.05)
+    assert floor['b'] == pytest.approx(950.5)
+
+
+@pytest.mark.parametrize('mask_null', [False, True])
+def test_plot_mtrf_mask_null(mask_null):
+    lags = pd.Index(np.arange(-10, 51) / 100, name='lag')
+    names = ['100 Hz', '200 Hz']
+    rng = np.random.default_rng(0)
+    null = pd.concat({float(s): pd.DataFrame(
+        rng.uniform(-1, 1, (len(lags), 2)) * [1, 10], lags, names)
+        for s in range(5)}, names=['shift'])
+    trf_ = pd.DataFrame(0.5, lags, names)
+    # Exceeds the floor of the first band but not that of the second
+    trf_.iloc[20] = 5
+    # Negative weights are shown too
+    trf_.iloc[30] = [-5, -20]
+
+    scores = pd.DataFrame({'alpha': [1.0, 1.0], 'fold': [0, 1],
+                           'r': [0.1, 0.2]})
+    result = {'z_null': 1.0, 'alpha': 1.0,
+              'baseline': {'feature': 'envelope', 'alpha': 1.0},
+              'r_minus_baseline': {'mean': 0.0, 'per_fold': [0, 0],
+                                   'n_folds_better': 0}}
+    figure, axes = st.plt.subplots(1, 3)
+    st.plot_mtrf(axes, 'spectrogram', trf_, null, scores, scores,
+                 st.ANALYSES['spectrogram'], None, (0, 0.3), result,
+                 mask_null=mask_null)
+    shown = np.ma.filled(axes[0].collections[0].get_array(), np.nan)
+    shown = shown.reshape(2, len(lags))
+    st.plt.close(figure)
+
+    expected = np.full((2, len(lags)), np.nan if mask_null else 0.5)
+    expected[1, 20] = np.nan if mask_null else 5
+    expected[0, 20] = 5
+    expected[:, 30] = [-5, -20]
+    assert_allclose(shown, expected)
 
 
 ################################################################################
@@ -434,9 +481,39 @@ def recording(tmp_path):
     return path, stim_root
 
 
-def test_process_file(recording):
+def assert_plots_equal(actual, expected):
+    '''
+    Compare what `plot_trfs` is given, ignoring what saving to CSV and JSON
+    changes (tuples to lists, names and types of the labels, last digit).
+    '''
+    assert [kind for kind, _ in actual] == [kind for kind, _ in expected]
+    for (_, a), (_, b) in zip(actual, expected):
+        assert set(a) == set(b)
+        for key in b:
+            if isinstance(b[key], pd.DataFrame):
+                pd.testing.assert_frame_equal(
+                    a[key].reset_index(drop=key.endswith('scores')),
+                    b[key].reset_index(drop=key.endswith('scores')),
+                    check_names=False, check_column_type=False)
+            elif key in ('settings', 'result'):
+                as_json = json.dumps(b[key], cls=PsiDataJsonEncoder)
+                assert a[key] == json.loads(as_json)
+            elif b[key] is None:
+                assert a[key] is None
+            elif key == 'name':
+                assert a[key] == b[key]
+            else:
+                assert_allclose(a[key], b[key])
+
+
+def test_process_file(recording, monkeypatch):
     path, stim_root = recording
     manager = ClassicDatasetManager(path, cb=None)
+    plotted = []
+    plot_trfs = st.plot_trfs
+    monkeypatch.setattr(st, 'plot_trfs',
+                        lambda p, *a: (plotted.append(p),
+                                       plot_trfs(p, *a))[1])
     st.process_file(path, manager, stim_root,
                     analyses=['envelope', 'spectrogram'])
 
@@ -477,6 +554,19 @@ def test_process_file(recording):
     for suffix in st.EXPECTED_SUFFIXES:
         assert (path / suffix).exists()
     assert (path / 'TRF.png').exists() and (path / 'TRF checks.png').exists()
+
+    # The figure can be redrawn from the saved files
+    (path / 'TRF.pdf').unlink()
+    (path / 'TRF.png').unlink()
+    st.replot(path, manager, mask_null=True)
+    assert (path / 'TRF.pdf').exists() and (path / 'TRF.png').exists()
+    from_fit, from_files = plotted
+    assert_plots_equal(from_files, from_fit)
+
+
+def test_replot_skips_recording_not_analyzed(tmp_path):
+    st.replot(tmp_path, ClassicDatasetManager(tmp_path, cb=None))
+    assert not (tmp_path / 'TRF.pdf').exists()
 
 
 def test_process_file_without_mic(recording):

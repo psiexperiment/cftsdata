@@ -7,6 +7,11 @@ Usage::
 
     summarize-trf <folder or recording> --stim-root <playlist folder>
 
+To redraw the TRF figure of recordings already analyzed from the saved
+results, without fitting anything (see `replot`)::
+
+    summarize-trf <folder or recording> --replot
+
 Needs the optional dependencies in the ``trf`` group (``pip install
 cftsdata[trf]``: mne, scikit-learn and soundfile).
 
@@ -95,7 +100,10 @@ it is not subtracted.
 Output (see `cftsdata.loaders.trf` for the files and their loaders)
 -------------------------------------------------------------------
 ``TRF.*``
-    Every TRF, one row per analysis, with its cross-validation.
+    Every TRF, one row per analysis, with its cross-validation. With
+    ``--mask-null``, the heatmap of the multivariate TRF shows only the
+    weights that exceed the null floor of their band (see `null_floor`); the
+    rest are gray. The CSV file always has all the weights.
 ``TRF checks.*``
     The checks of the stimulus and the recording: impulse response and
     transfer function, the per-trial microphone checks and the per-trial EEG
@@ -115,6 +123,7 @@ from scipy import signal
 from psidata.manager import add_default_options, process_files
 
 import cftsdata
+from .loaders import trf as trf_loaders
 from .loaders.trf import SUFFIXES, analysis_suffix
 from .trf import (TRF, StimulusLoader, bandpass, build_regressors,
                   decimate_signal, fractional_delay, onset_position, resample,
@@ -183,6 +192,11 @@ ALPHAS = 10.0 ** np.arange(-6, 3)
 
 #: Circular shifts of the EEG against the stimulus used for the null TRFs.
 N_NULL = 20
+
+#: Percentile of the magnitude of the null weights that a weight of the
+#: multivariate TRF must exceed to be shown on the heatmap when masking it
+#: (see `null_floor`).
+NULL_FLOOR_PERCENTILE = 95
 
 #: Rate (Hz) the microphone is decimated to. Must be an integer decimation of
 #: the recording rate and above twice the sound files' bandwidth.
@@ -367,6 +381,19 @@ def window_rms(trf, window):
     values = trf.values[..., m] if isinstance(trf, pd.DataFrame) \
         else trf.values[m]
     return np.sqrt(np.mean(values ** 2, axis=-1))
+
+
+def null_floor(null, percentile=NULL_FLOOR_PERCENTILE):
+    '''
+    Null floor of each feature of a multivariate TRF: `percentile` of the
+    magnitude of its null weights (`null` is indexed by shift and lag, one
+    column per feature).
+
+    Pooled over lags as well as shifts, since N_NULL shifts are too few to
+    estimate the tail at each lag. It is not corrected for the number of
+    weights, so about 100 - `percentile` % of them exceed it by chance.
+    '''
+    return null.abs().quantile(percentile / 100)
 
 
 def compare_to_null(rms, null_rms):
@@ -784,16 +811,26 @@ def plot_trf(axes, name, trfs, null, scores, best_alpha, settings,
 
 
 def plot_mtrf(axes, name, trf, null, scores, baseline_scores, settings,
-              acoustic_delay, window, result):
+              acoustic_delay, window, result, mask_null=False):
     '''
     Multivariate TRF: weights of each band on `axes[0]`, their mean on
     `axes[1]` and cross-validation (with the univariate baseline) on
-    `axes[2]`. `null` is indexed by shift and lag.
+    `axes[2]`. `null` is indexed by shift and lag. If `mask_null`, weights
+    that do not exceed the band's `null_floor` are gray.
     '''
     lag = trf.index.values * 1e3
     ax = axes[0]
     vmax = np.abs(trf.values).max()
-    mesh = ax.pcolormesh(lag, np.arange(trf.shape[1]), trf.values.T,
+    shown = trf
+    title = f'{name}: weights'
+    if mask_null:
+        # Weights within the null are NaN, so the gray background (as the
+        # null in the other plots) shows through. White would look like a
+        # weight near 0.
+        shown = trf.where(trf.abs().gt(null_floor(null), axis='columns'))
+        ax.set_facecolor('0.8')
+        title += f' (gray: within {NULL_FLOOR_PERCENTILE}% null)'
+    mesh = ax.pcolormesh(lag, np.arange(trf.shape[1]), shown.values.T,
                          cmap='RdBu_r', vmin=-vmax, vmax=vmax,
                          shading='nearest')
     ax.set_yticks(np.arange(trf.shape[1]))
@@ -803,7 +840,7 @@ def plot_mtrf(axes, name, trf, null, scores, baseline_scores, settings,
         ax.axvline(acoustic_delay * 1e3, color='k', ls='--', lw=0.75)
     ax.set_xlabel('Lag re electrical onset (ms)')
     ax.set_ylabel('Band (center)')
-    ax.set_title(f'{name}: weights')
+    ax.set_title(title)
     # Inset, so the colorbar stays next to the heatmap whatever the widths of
     # the columns (set by the other rows of `plot_trfs`).
     cax = ax.inset_axes([1.02, 0, 0.03, 1])
@@ -838,18 +875,18 @@ def plot_mtrf(axes, name, trf, null, scores, baseline_scores, settings,
                       f'of {len(d["per_fold"])} folds)')
 
 
-def plot_trfs(plots):
+def plot_trfs(plots, mask_null=False):
     '''
     All the TRFs in one figure, one row per analysis (`plots` is a list of
     what `run_trf` and `run_mtrf` return). The cross-validation is in the
-    last column.
+    last column. `mask_null` is passed to `plot_mtrf`.
     '''
     figure = plt.figure(figsize=(17, 4 * len(plots)), constrained_layout=True)
     grid = figure.add_gridspec(len(plots), 3)
     for row, (kind, kwargs) in enumerate(plots):
         if kind == 'mtrf':
             axes = [figure.add_subplot(grid[row, i]) for i in range(3)]
-            plot_mtrf(axes, **kwargs)
+            plot_mtrf(axes, mask_null=mask_null, **kwargs)
         else:
             axes = [figure.add_subplot(grid[row, 0:2]),
                     figure.add_subplot(grid[row, 2])]
@@ -1035,9 +1072,72 @@ def save_figure(manager, figure, pdf_suffix, png_suffix):
     plt.close(figure)
 
 
+def save_trf_figure(manager, plots, mask_null=False):
+    '''
+    Plot the TRFs (see `plot_trfs`) and save the figure.
+    '''
+    figure = plot_trfs(plots, mask_null)
+    figure.suptitle(manager.get_proc_filename(SUFFIXES['figure']).stem)
+    save_figure(manager, figure, SUFFIXES['figure'], SUFFIXES['figure_png'])
+
+
+def load_trf_plots(manager):
+    '''
+    What `plot_trfs` needs (as returned by `run_trf` and `run_mtrf`), from
+    the files saved by `process_file`.
+    '''
+    def load(loader, product, name):
+        filename = manager.get_proc_filename(analysis_suffix(product, name))
+        return loader(filename, name)
+
+    summary = trf_loaders.summary(
+        manager.get_proc_filename(SUFFIXES['summary']))
+    plots = []
+    for name, result in summary['analyses'].items():
+        trf = load(trf_loaders.trf, 'trf', name)
+        scores = load(trf_loaders.cross_validation, 'cv', name)
+        kwargs = dict(name=name, null=load(trf_loaders.null, 'null', name),
+                      settings=result['settings'],
+                      acoustic_delay=summary.get('acoustic_delay') or None,
+                      window=result['response_window'], result=result)
+        if result['settings'].get('multivariate', False):
+            is_mtrf = scores['model'] == 'mtrf'
+            plots.append(('mtrf', dict(trf=trf.drop(columns='mean'),
+                                       scores=scores[is_mtrf],
+                                       baseline_scores=scores[~is_mtrf],
+                                       **kwargs)))
+        else:
+            plots.append(('trf', dict(trfs=trf, scores=scores,
+                                      best_alpha=mean_best_alpha(scores),
+                                      **kwargs)))
+    return plots
+
+
+def replot(filename, manager, mask_null=False):
+    '''
+    Redraw the TRF figure (not the checks figure) of a recording from the
+    files saved by `process_file`. Needs neither the sound files nor the
+    EEG. Skips recordings that have not been analyzed. `mask_null` is as in
+    `process_file`.
+    '''
+    if not manager.is_processed(SUFFIXES['summary']):
+        log.warning('%s has not been analyzed; nothing to replot', filename)
+        return
+    save_trf_figure(manager, load_trf_plots(manager), mask_null)
+
+
 ################################################################################
 # Analysis
 ################################################################################
+def mean_best_alpha(scores):
+    '''
+    Best ridge parameter of each feature of a univariate TRF, averaged across
+    features.
+    '''
+    return scores.groupby(['feature', 'alpha'])['r'].mean() \
+        .groupby('feature').idxmax().str[1].mean()
+
+
 def run_trf(label, settings, regressors, y, delay, manager, summary):
     '''
     Fit, test against the null and save the univariate TRF of each feature
@@ -1081,10 +1181,8 @@ def run_trf(label, settings, regressors, y, delay, manager, summary):
     manager.save_df(out, analysis_suffix('trf', label))
     manager.save_df(null, analysis_suffix('null', label))
     manager.save_df(scores, analysis_suffix('cv', label), index=False)
-    best = scores.groupby(['feature', 'alpha'])['r'].mean() \
-        .groupby('feature').idxmax().str[1].mean()
     return 'trf', dict(name=label, trfs=out, null=null, scores=scores,
-                       best_alpha=best, settings=settings,
+                       best_alpha=mean_best_alpha(scores), settings=settings,
                        acoustic_delay=delay or None, window=window,
                        result=result)
 
@@ -1220,7 +1318,8 @@ def run_microphone(fh, mic, events, load_stim, t_start, t_end, manager,
     return acoustic_delay, impulse_response, mic_check
 
 
-def process_file(filename, manager, stim_root, analyses=None, use_mic=True):
+def process_file(filename, manager, stim_root, analyses=None, use_mic=True,
+                 mask_null=False):
     '''
     Fit the TRFs of a recording and check its stimulus and EEG (see the
     module docstring).
@@ -1236,6 +1335,10 @@ def process_file(filename, manager, stim_root, analyses=None, use_mic=True):
         If False, skip everything that uses the microphone (there is then no
         acoustic delay, so the response windows start at the electrical
         onset).
+    mask_null : bool
+        If True, the heatmap of the multivariate TRF shows only the weights
+        that exceed the null floor (see `null_floor`). Affects only the
+        figure.
     '''
     if analyses is None:
         analyses = list(ANALYSES)
@@ -1329,11 +1432,7 @@ def process_file(filename, manager, stim_root, analyses=None, use_mic=True):
         manager.save_df(eeg_check, SUFFIXES['eeg_check'], index=False)
         report_flags(eeg_check, 'eeg_check', summary, EEG_CHECK)
 
-        title = manager.get_proc_filename(SUFFIXES['figure']).stem
-        figure = plot_trfs(trf_plots)
-        figure.suptitle(title)
-        save_figure(manager, figure, SUFFIXES['figure'],
-                    SUFFIXES['figure_png'])
+        save_trf_figure(manager, trf_plots, mask_null)
         title = manager.get_proc_filename(SUFFIXES['checks_figure']).stem
         save_figure(manager,
                     plot_checks(impulse_response, mic_check, eeg_check,
@@ -1347,17 +1446,37 @@ def process_file(filename, manager, stim_root, analyses=None, use_mic=True):
 def main():
     parser = argparse.ArgumentParser('Summarize TRF files in folder')
     add_default_options(parser)
-    parser.add_argument('--stim-root', required=True,
+    parser.add_argument('--stim-root',
                         help='Folder the sound files in the events file are '
-                        'relative to (the playlist folder)')
+                        'relative to (the playlist folder). Required unless '
+                        'replotting or clearing.')
+    parser.add_argument('--replot', action='store_true',
+                        help='Only redraw the TRF figure of recordings '
+                        'already analyzed, from the saved results')
+    parser.add_argument('--mask-null', action='store_true',
+                        help='Show only the weights that exceed the null '
+                        'floor on the heatmap of the multivariate TRF')
     parser.add_argument('--analysis', action='append', choices=list(ANALYSES),
                         help='Analysis to run (repeat for several; default: '
                         'all)')
     parser.add_argument('--no-mic', action='store_true',
                         help='Skip everything that uses the microphone')
     args = vars(parser.parse_args())
-    fn = partial(process_file, stim_root=args.pop('stim_root'),
-                 analyses=args.pop('analysis'),
-                 use_mic=not args.pop('no_mic'))
+    stim_root = args.pop('stim_root')
+    analyses = args.pop('analysis')
+    no_mic = args.pop('no_mic')
+    mask_null = args.pop('mask_null')
+    if args.pop('replot'):
+        if args['mode'] == 'clear' or analyses or no_mic:
+            parser.error('--replot cannot be used with --mode clear, '
+                         '--analysis or --no-mic')
+        fn = partial(replot, mask_null=mask_null)
+        # The figure generally exists already
+        args['mode'] = 'reprocess'
+    else:
+        if stim_root is None and args['mode'] != 'clear':
+            parser.error('--stim-root is required')
+        fn = partial(process_file, stim_root=stim_root, analyses=analyses,
+                     use_mic=not no_mic, mask_null=mask_null)
     process_files(glob_pattern='**/*trf*', fn=fn,
                   expected_suffixes=EXPECTED_SUFFIXES, **args)
