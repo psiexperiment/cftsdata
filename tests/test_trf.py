@@ -580,6 +580,32 @@ def test_process_file_without_mic(recording):
     assert (path / 'TRF checks.pdf').exists()
 
 
+def test_stimulus_loader_paused_trial(recording):
+    path, stim_root = recording
+    event = trf.TRF(path).events.iloc[0].copy()
+    load = trf.StimulusLoader(stim_root)
+    whole = load(event)
+    fs = event['wav_fs']
+
+    event['stim_onset'], event['duration'] = 0.5, 1.0
+    event['fade_in'], event['fade_out'] = 0.05, 0
+    part = load(event)
+    lb, n, n_fade = int(0.5 * fs), int(fs), int(0.05 * fs)
+    assert len(part) == n
+    assert_allclose(part[n_fade:], whole[lb + n_fade:lb + n])
+    ramp = np.arange(1, n_fade + 1) / n_fade
+    assert_allclose(part[:n_fade], whole[lb:lb + n_fade] * ramp)
+
+    event['fade_in'], event['fade_out'] = 0, 0.05
+    part = load(event)
+    assert_allclose(part[:-n_fade], whole[lb:lb + n - n_fade])
+    assert_allclose(part[-n_fade:], whole[lb + n - n_fade:lb + n] * ramp[::-1])
+
+    # The cached copy of the file is not changed
+    event['stim_onset'] = np.nan
+    assert_allclose(load(event), whole)
+
+
 def test_stimulus_loader_checks_sha256(recording):
     path, stim_root = recording
     events = trf.TRF(path).events

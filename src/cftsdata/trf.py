@@ -10,6 +10,10 @@ trf_events.tsv
     to the playlist folder unless absolute), `stim_sha256`, `scale_factor`
     (output volts per unit of the sound file, including polarity), `wav_fs`
     and so on.
+    In runs that can be paused partway through a trial (`bramhall-trf-run` in
+    bramhall-pilot), a trial has a row for each part played, with `stim_onset`
+    (s from the start of the sound file), `fade_in` and `fade_out` (duration
+    of the linear ramps, s). See `played_part`.
 trf_plan.json
     Everything needed to regenerate the run (playlist, settings, stimuli,
     trials).
@@ -106,6 +110,25 @@ class TRF(Recording):
         return None
 
 
+def played_part(waveform, event):
+    '''
+    The part of a sound file that was played for `event` (a row of the events
+    file), with its ramps. This is the whole file unless the events file has
+    `stim_onset`, i.e., the paradigm can pause partway through a trial.
+    '''
+    if pd.isna(event.get('stim_onset')):
+        return waveform
+    fs = event['wav_fs']
+    lb = int(round(event['stim_onset'] * fs))
+    x = waveform[lb:lb + int(round(event['duration'] * fs))].copy()
+    n = np.arange(1, len(x) + 1)
+    if event['fade_in'] > 0:
+        x *= np.minimum(n / (event['fade_in'] * fs), 1)
+    if event['fade_out'] > 0:
+        x *= np.minimum(n[::-1] / (event['fade_out'] * fs), 1)
+    return x
+
+
 class StimulusLoader:
     '''
     Reads the sound files played (once each), checking each against the
@@ -125,7 +148,7 @@ class StimulusLoader:
     def __call__(self, event):
         '''
         Samples (full scale 1, mono) of the sound file of `event` (a row of
-        the events file).
+        the events file) that were played (see `played_part`).
         '''
         import soundfile
         from psiaudio.wav_cache import file_sha256
@@ -145,7 +168,7 @@ class StimulusLoader:
                                  f'{event["wav_fs"]} in the events file')
             # Mono (the paradigm plays the first channel)
             self._cache[key] = waveform[:, 0]
-        return self._cache[key]
+        return played_part(self._cache[key], event)
 
 
 ################################################################################
